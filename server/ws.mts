@@ -266,7 +266,7 @@ async function handleReconcile(socket: AuthedSocket, roomId: string, version: nu
       type: "playback.state",
       roomId,
       state: session.state,
-      positionMs: session.positionMs,
+      positionMs: effectivePositionMs(session),
       version: session.version,
       updatedBy: session.updatedById,
       updatedAt: session.updatedAt,

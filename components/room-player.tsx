@@ -43,6 +43,7 @@ interface RoomPlayerProps {
 }
 
 const YT_PLAYING = 1
+const YT_PAUSED = 2
 
 export function RoomPlayer({
   roomId,
@@ -71,6 +72,8 @@ export function RoomPlayer({
     isHost,
     userId,
     send,
+    ready: playerReady,
+    onPlaybackBlocked: () => setNeedsTapToSync(true),
   })
 
   // Expose setReceivedSyncState to RoomView via ref so the socket can deliver
@@ -131,19 +134,21 @@ export function RoomPlayer({
     (action: "play" | "pause" | "seek", positionMs?: number) => {
       if (!isHost || !synced) return
       const baseVersion = optimistic.version
+      // Player time is fractional seconds; the session stores whole ms.
+      const targetPositionMs = positionMs != null ? Math.round(positionMs) : undefined
       send({
         type: "playback.command",
         roomId,
-        command: { action, positionMs, version: baseVersion },
+        command: { action, positionMs: targetPositionMs, version: baseVersion },
       })
       // Apply locally immediately
       if (action === "play") playerRef.current?.play()
       else if (action === "pause") playerRef.current?.pause()
-      else if (action === "seek" && positionMs != null)
-        playerRef.current?.seek(positionMs / 1000)
+      else if (action === "seek" && targetPositionMs != null)
+        playerRef.current?.seek(targetPositionMs / 1000)
       setOptimistic({
         state: action === "pause" ? "PAUSED" : "PLAYING",
-        positionMs: positionMs ?? optimistic.positionMs,
+        positionMs: targetPositionMs ?? optimistic.positionMs,
         version: baseVersion + 1,
       })
       // Fast path: broadcast sync to guests without waiting for server echo
@@ -166,7 +171,26 @@ export function RoomPlayer({
     }
   }, [playback, applyAuthoritative])
 
-  const onStateChange = React.useCallback((_state: YT.PlayerState) => {}, [])
+  // The host may also play/pause with YouTube's own controls. Treat any
+  // play/pause that did not come from our optimistic state as a host command
+  // so guests follow it immediately (previously native controls were ignored
+  // and a native pause never reached the room).
+  const onStateChange = React.useCallback(
+    (state: YT.PlayerState) => {
+      if (state === YT_PLAYING) setNeedsTapToSync(false)
+      if (!isHost || !synced) return
+      if (state !== YT_PLAYING && state !== YT_PAUSED) return
+
+      const playing = state === YT_PLAYING
+      if (playing === (optimistic.state === "PLAYING")) return
+
+      sendCommand(
+        playing ? "play" : "pause",
+        (playerRef.current?.getCurrentTime() ?? 0) * 1000
+      )
+    },
+    [isHost, synced, optimistic.state, sendCommand]
+  )
 
   if (!media.id) return null
 
@@ -233,7 +257,12 @@ export function RoomPlayer({
           <Button
             type="button"
             disabled={!isHost}
-            onClick={() => sendCommand(optimistic.state === "PLAYING" ? "pause" : "play")}
+            onClick={() =>
+              sendCommand(
+                optimistic.state === "PLAYING" ? "pause" : "play",
+                (playerRef.current?.getCurrentTime() ?? 0) * 1000
+              )
+            }
           >
             {optimistic.state === "PLAYING" ? "Pause" : "Play"}
           </Button>

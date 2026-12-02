@@ -111,8 +111,15 @@ export async function applyCommand(input: {
     justCreated = true
   }
 
-  const positionMs =
-    input.command.action === "seek" ? input.command.positionMs : input.command.positionMs ?? session.positionMs
+  // A pause must capture where playback actually stopped, not the position
+  // frozen when play was pressed — otherwise every client jumps backwards on
+  // pause. Clients that send an explicit position (pause/seek/play from the
+  // player) win; otherwise use the effective position of the current state.
+  // Positions are whole milliseconds in the database, so round the float
+  // seconds a player reports.
+  const positionMs = Math.round(
+    input.command.positionMs ?? effectivePositionMs(session)
+  )
 
   const data: Prisma.PlaybackSessionUpdateInput = {
     state: input.command.action === "pause" ? PlaybackState.PAUSED : PlaybackState.PLAYING,

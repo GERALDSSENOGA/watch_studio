@@ -61,13 +61,28 @@ export function YouTubePlayer({
     callbacks.current = { onReady, onStateChange, onError, onPlaybackRateChange }
   }, [onReady, onStateChange, onError, onPlaybackRateChange])
 
+  // The IFrame API attaches the player methods asynchronously, so a caller can
+  // briefly see the player object before getCurrentTime/playVideo exist.
+  // Guard every method instead of throwing out of the sync heartbeat.
   const controls = React.useMemo<YouTubeControls>(
     () => ({
-      play: () => playerRef.current?.playVideo(),
-      pause: () => playerRef.current?.pauseVideo(),
-      seek: (seconds: number) => playerRef.current?.seekTo(seconds, true),
-      getState: () => playerRef.current?.getPlayerState() ?? null,
-      getCurrentTime: () => playerRef.current?.getCurrentTime() ?? 0,
+      play: () => {
+        if (typeof playerRef.current?.playVideo === "function") playerRef.current.playVideo()
+      },
+      pause: () => {
+        if (typeof playerRef.current?.pauseVideo === "function") playerRef.current.pauseVideo()
+      },
+      seek: (seconds: number) => {
+        if (typeof playerRef.current?.seekTo === "function") playerRef.current.seekTo(seconds, true)
+      },
+      getState: () =>
+        typeof playerRef.current?.getPlayerState === "function"
+          ? playerRef.current.getPlayerState()
+          : null,
+      getCurrentTime: () =>
+        typeof playerRef.current?.getCurrentTime === "function"
+          ? playerRef.current.getCurrentTime()
+          : 0,
       getPlaybackRate: () => (playerRef.current as any)?.getPlaybackRate?.() ?? 1,
     }),
     []

@@ -1,13 +1,28 @@
 "use client"
 
-import { useEffect, useRef, useCallback, useState } from "react"
+import { useEffect, useRef, useCallback, useState, type MutableRefObject } from "react"
 
 // Module-level socket cache shared across all RoomView instances so the
 // signaling WebSocket survives page navigation (e.g. leaving a room tab while
 // screen sharing is active). Without this, each mount/unmount closes the
 // socket and pending WebRTC ICE restarts fail because signaling is unavailable.
 let sharedSocketRef: WebSocket | null = null
-let sharedListeners: Array<{ token: string; handlers: RoomSocketEventHandlers }> = []
+let sharedSocketAuthenticated = false
+let sharedSocketUser: {
+  id: string
+  name: string | null
+  email: string | null
+  image: string | null
+} | null = null
+
+type SharedListener = {
+  token: string
+  handlersRef: MutableRefObject<RoomSocketEventHandlers>
+  setConnected: (value: boolean) => void
+  setAuthenticated: (value: boolean) => void
+}
+
+let sharedListeners: SharedListener[] = []
 
 export type RoomSocketEventHandlers = {
   onAuth?: (user: { id: string; name: string | null; email: string | null; image: string | null }) => void
@@ -77,19 +92,44 @@ export function useRoomSocket({
     if (!token) return
 
     // Register this instance's handlers so incoming messages reach it.
+    const listener: SharedListener = {
+      token,
+      handlersRef,
+      setConnected,
+      setAuthenticated,
+    }
     const listenerIndex = sharedListeners.findIndex((l) => l.token === token)
     if (listenerIndex === -1) {
-      sharedListeners.push({ token, handlers })
+      sharedListeners.push(listener)
     } else {
-      sharedListeners[listenerIndex] = { token, handlers }
+      sharedListeners[listenerIndex] = listener
+    }
+
+    const each = (fn: (handlers: RoomSocketEventHandlers) => void) => {
+      for (const l of sharedListeners) {
+        if (l.token === token) fn(l.handlersRef.current)
+      }
+    }
+    const setAll = (value: boolean) => {
+      for (const l of sharedListeners) {
+        if (l.token !== token) continue
+        l.setConnected(value)
+        if (!value) l.setAuthenticated(false)
+      }
     }
 
     // Reuse the shared socket if it's open; otherwise create a new one.
     if (sharedSocketRef && sharedSocketRef.readyState === WebSocket.OPEN) {
       wsRef.current = sharedSocketRef
       setConnected(true)
-      if (authenticatedRef.current) {
-        handlersRef.current.onConnect?.()
+      if (sharedSocketAuthenticated) {
+        authenticatedRef.current = true
+        setAuthenticated(true)
+        // Re-announce the authenticated user so the new room view joins its
+        // room (onAuth sends room.join); onConnect alone would leave it
+        // connected but not in the room.
+        if (sharedSocketUser) each((h) => h.onAuth?.(sharedSocketUser!))
+        else each((h) => h.onConnect?.())
       }
       return
     }
@@ -101,11 +141,12 @@ export function useRoomSocket({
     const url = `${baseUrl}/?token=${encodeURIComponent(token)}`
     const ws = new WebSocket(url)
     sharedSocketRef = ws
+    sharedSocketAuthenticated = false
     wsRef.current = ws
 
     ws.onopen = () => {
-      setConnected(true)
-      handlersRef.current.onConnect?.()
+      setAll(true)
+      each((h) => h.onConnect?.())
     }
 
     ws.onmessage = (event) => {
@@ -116,41 +157,41 @@ export function useRoomSocket({
         return
       }
       const m = message as { type?: string }
-      if (m.type === "auth.ok" || m.type === "auth.error") {
-        console.log("[ws-debug] msg", m.type, "wsRef===ws:", wsRef.current === ws, "wsRef.readyState:", wsRef.current?.readyState, "ws.readyState:", ws.readyState)
-      }
       switch (m.type) {
         case "auth.ok": {
           const mm = m as { user: { id: string; name: string | null; email: string | null; image: string | null } }
-          if (wsRef.current !== ws) wsRef.current = ws
-          setAuthenticated(true)
+          sharedSocketAuthenticated = true
+          sharedSocketUser = mm.user
           authenticatedRef.current = true
-          handlersRef.current.onAuth?.(mm.user)
+          for (const l of sharedListeners) {
+            if (l.token === token) l.setAuthenticated(true)
+          }
+          each((h) => h.onAuth?.(mm.user))
           break
         }
         case "auth.error": {
           const mm = m as { code: string; message?: string }
-          handlersRef.current.onError?.(mm.code, mm.message)
+          each((h) => h.onError?.(mm.code, mm.message))
           break
         }
         case "room.joined": {
           const mm = m as { presence: Array<{ userId: string; userName: string | null; role: string }> }
-          handlersRef.current.onPresence?.(mm.presence ?? [])
+          each((h) => h.onPresence?.(mm.presence ?? []))
           break
         }
         case "presence.joined": {
           const mm = m as { userId: string; userName: string | null; role: string }
-          handlersRef.current.onPresenceJoined?.(mm)
+          each((h) => h.onPresenceJoined?.(mm))
           break
         }
         case "presence.left": {
           const mm = m as { userId: string; userName: string | null }
-          handlersRef.current.onPresenceLeft?.(mm)
+          each((h) => h.onPresenceLeft?.(mm))
           break
         }
         case "chat.message": {
           const mm = m as { message: { id: string; userId: string; userName: string | null; userImage: string | null; body: string; createdAt: string } }
-          handlersRef.current.onChatMessage?.(mm.message)
+          each((h) => h.onChatMessage?.(mm.message))
           break
         }
         case "playback.state": {
@@ -163,12 +204,12 @@ export function useRoomSocket({
             updatedAt: string
             media: { id: string; title: string; providerId: string; originalUrl: string }
           }
-          handlersRef.current.onPlaybackState?.(mm)
+          each((h) => h.onPlaybackState?.(mm))
           break
         }
         case "playback.error": {
           const mm = m as { code: string; message?: string }
-          handlersRef.current.onPlaybackError?.(mm.code, mm.message)
+          each((h) => h.onPlaybackError?.(mm.code, mm.message))
           break
         }
         case "playback.sync.state": {
@@ -180,7 +221,7 @@ export function useRoomSocket({
             updatedAt: number
             hostId: string | null
           }
-          handlersRef.current.onPlaybackSync?.(mm)
+          each((h) => h.onPlaybackSync?.(mm))
           break
         }
         case "webrtc.offer":
@@ -189,7 +230,7 @@ export function useRoomSocket({
         case "webrtc.screen-share.started":
         case "webrtc.screen-share.stopped":
         case "webrtc.screen-share.resume": {
-          handlersRef.current.onWebRTCSignal?.(m as { type: string; [key: string]: unknown })
+          each((h) => h.onWebRTCSignal?.(m as { type: string; [key: string]: unknown }))
           break
         }
         default:
@@ -198,10 +239,12 @@ export function useRoomSocket({
     }
 
     ws.onclose = () => {
-      setConnected(false)
+      setAll(false)
+      sharedSocketAuthenticated = false
+      sharedSocketUser = null
       if (wsRef.current === ws) wsRef.current = null
       if (sharedSocketRef === ws) sharedSocketRef = null
-      handlersRef.current.onDisconnect?.()
+      each((h) => h.onDisconnect?.())
       if (authenticatedRef.current) {
         reconnectTimerRef.current = setTimeout(() => connectRef.current?.(), 2000)
       }
@@ -210,7 +253,12 @@ export function useRoomSocket({
     ws.onerror = () => {
       ws.close()
     }
-  }, [token, baseUrl, handlers])
+    // `handlers` are read through handlersRef, so the socket must not be
+    // re-created when a handler callback's identity changes (it does on every
+    // render). Re-creating it here used to tear down and reopen the socket
+    // continuously, so the room never left "Connecting to room…" and live
+    // playback/presence messages never arrived.
+  }, [token, baseUrl])
 
   useEffect(() => {
     connectRef.current = connect
@@ -229,19 +277,20 @@ export function useRoomSocket({
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current)
       // Remove our handlers from the shared listener list; don't close the
       // shared socket — other RoomView instances may still need it.
-      sharedListeners = sharedListeners.filter((l) => l.token !== token)
-      if (wsRef.current && wsRef.current !== sharedSocketRef) {
-        wsRef.current.close()
-      }
-      wsRef.current = null
+      sharedListeners = sharedListeners.filter((l) => l.handlersRef !== handlersRef)
+      authenticatedRef.current = false
       setConnected(false)
+      setAuthenticated(false)
+      wsRef.current = null
       // If no listeners remain, close the shared socket.
       if (sharedListeners.length === 0 && sharedSocketRef) {
         sharedSocketRef.close()
         sharedSocketRef = null
+        sharedSocketAuthenticated = false
+        sharedSocketUser = null
       }
     }
-  }, [connect, token])
+  }, [connect])
 
   return {
     send,
