@@ -8,6 +8,7 @@ import { applyCommand, getSession, effectivePositionMs } from "../lib/services/p
 import { createMessage, getMessages } from "../lib/services/chat.service.ts"
 import { assertMembership } from "../lib/services/room.service.ts"
 import { dedupePresenceByUser, type PresenceEntry } from "../lib/presence.ts"
+import { PendingSignalBuffer } from "../lib/webrtc/pending-signals.ts"
 
 const PORT = Number(process.env.WS_PORT ?? 3001)
 const HEARTBEAT_INTERVAL_MS = 30_000
@@ -25,6 +26,12 @@ interface AuthedSocket extends WebSocket {
 
 const clients = new Set<AuthedSocket>()
 const roomClients = new Map<string, Set<AuthedSocket>>()
+
+// Signaling addressed to a member whose socket has not joined the room yet
+// (a reconnect racing its own room.join, a guest joining as the host starts
+// sharing) used to be dropped, which stalled the peer connection it belonged
+// to. Hold it briefly and deliver it on join.
+const pendingSignals = new PendingSignalBuffer()
 
 // Last host-authoritative sync state per room, used to onboard new joiners.
 const roomSyncState = new Map<
@@ -62,14 +69,32 @@ function sendTo(client: AuthedSocket, payload: unknown) {
   if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(payload))
 }
 
-function sendToUser(roomId: string, userId: string, payload: unknown) {
+/** Delivers to every open socket of that user in the room; false when none. */
+function sendToUser(roomId: string, userId: string, payload: unknown): boolean {
   const set = roomClients.get(roomId)
-  if (!set) return
+  if (!set) return false
   const message = JSON.stringify(payload)
+  let delivered = false
   for (const client of set) {
     if (client.authenticated && client.userId === userId && client.readyState === WebSocket.OPEN) {
       client.send(message)
+      delivered = true
     }
+  }
+  return delivered
+}
+
+/**
+ * Relay one signaling message, holding it for a member who is not in the room
+ * yet instead of dropping it.
+ */
+function relayToUser(roomId: string, userId: string, payload: unknown) {
+  if (!sendToUser(roomId, userId, payload)) pendingSignals.queue(roomId, userId, payload)
+}
+
+function flushPendingSignals(roomId: string, userId: string) {
+  for (const payload of pendingSignals.take(roomId, userId)) {
+    sendToUser(roomId, userId, payload)
   }
 }
 
@@ -150,6 +175,8 @@ async function handleJoin(socket: AuthedSocket, roomId: string) {
     // participant: repeated joins (StrictMode remounts, duplicate join
     // messages, tab reconnects) must be idempotent.
     sendTo(socket, { type: "room.joined", roomId, role, presence: presenceSnapshot(roomId) })
+    // Signaling that arrived while this socket was still joining.
+    flushPendingSignals(roomId, socket.userId)
     if (!alreadyInRoom) {
       broadcast(roomId, { type: "presence.joined", userId: socket.userId, userName: socket.userName, role }, socket)
     }
@@ -283,6 +310,7 @@ setInterval(() => {
     client.isAlive = false
     client.ping()
   }
+  pendingSignals.sweep()
 }, HEARTBEAT_INTERVAL_MS)
 wss.on("connection", (client) => {
   ;(client as AuthedSocket).isAlive = true
@@ -404,7 +432,7 @@ wss.on("connection", (ws, req) => {
         case "webrtc.offer": {
           const mm = m as { to?: string; sdp?: string; roomId?: string }
           if (!socket.authenticated || !socket.roomId || !mm.to || !mm.sdp) break
-          sendToUser(socket.roomId, mm.to, {
+          relayToUser(socket.roomId, mm.to, {
             type: "webrtc.offer",
             roomId: socket.roomId,
             from: socket.userId,
@@ -415,7 +443,7 @@ wss.on("connection", (ws, req) => {
         case "webrtc.answer": {
           const mm = m as { to?: string; sdp?: string; roomId?: string }
           if (!socket.authenticated || !socket.roomId || !mm.to || !mm.sdp) break
-          sendToUser(socket.roomId, mm.to, {
+          relayToUser(socket.roomId, mm.to, {
             type: "webrtc.answer",
             roomId: socket.roomId,
             from: socket.userId,
@@ -426,7 +454,7 @@ wss.on("connection", (ws, req) => {
         case "webrtc.ice-candidate": {
           const mm = m as { to?: string; candidate?: unknown; roomId?: string }
           if (!socket.authenticated || !socket.roomId || !mm.to || !mm.candidate) break
-          sendToUser(socket.roomId, mm.to, {
+          relayToUser(socket.roomId, mm.to, {
             type: "webrtc.ice-candidate",
             roomId: socket.roomId,
             from: socket.userId,

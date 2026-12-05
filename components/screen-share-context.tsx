@@ -21,6 +21,10 @@ import {
   AudioDevice,
 } from "@/lib/webrtc/audio-devices"
 
+// Upper bound on candidates held for a peer whose connection has not been
+// created yet; a fresh negotiation never needs more than a handful.
+const MAX_EARLY_CANDIDATES = 100
+
 interface ScreenShareContextValue {
   // Host state
   isSharing: boolean
@@ -171,6 +175,11 @@ export function ScreenShareProvider({ children }: ScreenShareProviderProps) {
   const pendingCandidatesRef = React.useRef<WeakMap<RTCPeerConnection, RTCIceCandidateInit[]>>(
     new WeakMap()
   )
+  // Candidates also beat the connection they belong to: a guest's candidate
+  // can arrive before the host builds that guest's connection, and the host's
+  // candidate can arrive before the offer that builds the guest's. Hold them
+  // by remote user id and apply them once that connection exists.
+  const earlyCandidatesRef = React.useRef<Map<string, RTCIceCandidateInit[]>>(new Map())
   const audioMonitorRef = React.useRef<Map<string, { getLevel: () => number; destroy: () => void }>>(
     new Map()
   )
@@ -222,6 +231,29 @@ export function ScreenShareProvider({ children }: ScreenShareProviderProps) {
       })
     }
   }, [])
+
+  // Hold a candidate whose connection does not exist yet.
+  const holdEarlyCandidate = React.useCallback(
+    (peerId: string, candidate: RTCIceCandidateInit) => {
+      const held = earlyCandidatesRef.current.get(peerId) ?? []
+      if (held.length >= MAX_EARLY_CANDIDATES) return
+      held.push(candidate)
+      earlyCandidatesRef.current.set(peerId, held)
+    },
+    []
+  )
+
+  // Apply the candidates held for this peer now that its connection exists.
+  // addIceCandidateWhenReady queues any that still precede the remote SDP.
+  const applyEarlyCandidates = React.useCallback(
+    (peerId: string, pc: RTCPeerConnection) => {
+      const held = earlyCandidatesRef.current.get(peerId)
+      if (!held) return
+      earlyCandidatesRef.current.delete(peerId)
+      for (const candidate of held) addIceCandidateWhenReady(pc, candidate)
+    },
+    [addIceCandidateWhenReady]
+  )
 
   // ------------------------------------------------------------------
   // SDP operations are async, and signals can arrive twice or out of order.
@@ -414,6 +446,7 @@ export function ScreenShareProvider({ children }: ScreenShareProviderProps) {
   // Host: close all peer connections
   // ------------------------------------------------------------------
   const closeAllPeers = React.useCallback(() => {
+    earlyCandidatesRef.current.clear()
     for (const [, pc] of peerConnectionsRef.current) {
       pc.close()
     }
@@ -701,6 +734,8 @@ export function ScreenShareProvider({ children }: ScreenShareProviderProps) {
 
       peerConnectionsRef.current.set(guestId, pc)
       setHostState((prev) => ({ ...prev, peerCount: peerConnectionsRef.current.size }))
+      // Candidates this guest sent while its connection was being built.
+      applyEarlyCandidates(guestId, pc)
 
       pc.createOffer()
         .then((offer) => pc.setLocalDescription(offer))
@@ -720,7 +755,14 @@ export function ScreenShareProvider({ children }: ScreenShareProviderProps) {
           console.error("Failed to create offer:", err)
         })
     },
-    [hostRenegotiate, logPeer, clearGrace, refreshHostConnectionState, sendSignal]
+    [
+      hostRenegotiate,
+      logPeer,
+      clearGrace,
+      refreshHostConnectionState,
+      sendSignal,
+      applyEarlyCandidates,
+    ]
   )
 
   const addPeer = React.useCallback((guestId: string, userId: string) => {
@@ -786,21 +828,30 @@ export function ScreenShareProvider({ children }: ScreenShareProviderProps) {
         }
         case "webrtc.ice-candidate": {
           const candidate = signal as WebRTCIceCandidate
+          if (!candidate.candidate) break
           const pc = peerConnectionsRef.current.get(candidate.from)
-          if (pc && candidate.candidate) {
-            addIceCandidateWhenReady(pc, candidate.candidate)
-          }
+          // No connection yet: hold it until createPeerForGuest builds one
+          // for this guest (the offer may still be in flight).
+          if (pc) addIceCandidateWhenReady(pc, candidate.candidate)
+          else holdEarlyCandidate(candidate.from, candidate.candidate)
           break
         }
       }
     },
-    [addIceCandidateWhenReady, enqueueSignaling, flushIceCandidates, sendSignal]
+    [
+      addIceCandidateWhenReady,
+      enqueueSignaling,
+      flushIceCandidates,
+      sendSignal,
+      holdEarlyCandidate,
+    ]
   )
 
   // ------------------------------------------------------------------
   // Guest: stop receiving
   // ------------------------------------------------------------------
   const stopReceiving = React.useCallback(() => {
+    earlyCandidatesRef.current.clear()
     const pc = guestPeerConnectionRef.current
     if (pc) {
       pc.close()
@@ -986,18 +1037,20 @@ export function ScreenShareProvider({ children }: ScreenShareProviderProps) {
           }
 
           guestPeerConnectionRef.current = pc
+          // Candidates that arrived before this offer built the connection.
+          applyEarlyCandidates(offer.from ?? "host", pc)
 
           answerOffer(pc, offer.sdp, offer.from ?? null)
           break
         }
         case "webrtc.ice-candidate": {
           const candidate = signal as WebRTCIceCandidate
+          if (!candidate.candidate) break
           const pc = guestPeerConnectionRef.current
-          if (pc && candidate.candidate) {
-            // Queue candidates that beat the host's offer: adding one before
-            // the remote description throws and the connection stalls.
-            addIceCandidateWhenReady(pc, candidate.candidate)
-          }
+          // The host's candidates routinely beat its offer: hold them until
+          // that offer builds the connection they belong to.
+          if (pc) addIceCandidateWhenReady(pc, candidate.candidate)
+          else holdEarlyCandidate(candidate.from ?? "host", candidate.candidate)
           break
         }
         case "webrtc.answer": {
@@ -1049,6 +1102,8 @@ export function ScreenShareProvider({ children }: ScreenShareProviderProps) {
       answerOffer,
       addPeer,
       hostUserIdRef,
+      holdEarlyCandidate,
+      applyEarlyCandidates,
     ]
   )
 
