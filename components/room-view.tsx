@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge"
 import { Avatar } from "@/components/ui/avatar"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { useToast } from "@/components/ui/toast"
-import { Spinner } from "@/components/ui/spinner"
+import { DottedLoader } from "@/components/ui/dotted-loader"
 import ScreenShare, { type ScreenShareHandle } from "@/components/screen-share"
 import { InviteUsersDialog } from "@/components/invite-users-dialog"
 import { ErrorBoundary } from "@/components/error-boundary"
@@ -270,13 +270,10 @@ export function RoomView({
     [send, room.id]
   )
 
-  if (!socketConnected || !socketAuthenticated) {
-    return (
-      <div className="mx-auto max-w-6xl px-6 py-6 flex flex-col items-center justify-center min-h-[600px]">
-        <Spinner /> <p className="mt-2">Connecting to room…</p>
-      </div>
-    )
-  }
+  // The room renders straight from server data; only the live socket features
+  // (presence, chat, playback sync) wait for the connection, so joining feels
+  // instant instead of blocking on the handshake.
+  const connecting = !socketConnected || !socketAuthenticated
 
   const playerColSpan = sidebarOpen ? "lg:col-span-7" : "lg:col-span-12"
 
@@ -288,33 +285,13 @@ export function RoomView({
           <h1 className="text-2xl font-bold">{room.name}</h1>
           {room.description && <p className="text-muted-foreground">{room.description}</p>}
         </div>
+        {connecting && <DottedLoader compact dotCount={6} label="Connecting…" />}
       </header>
 
       <div className="grid gap-6 lg:grid-cols-12 flex-1 min-h-0">
         {/* Player + playback column */}
         <div className={`${playerColSpan} space-y-6`}>
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Badge variant="muted">{room.status.toLowerCase()}</Badge>
-              {room.currentMedia ? (
-                <Badge
-                  variant={
-                    room.currentMedia.providerId === "youtube"
-                      ? "success"
-                      : "default"
-                  }
-                >
-                  {room.currentMedia.providerId === "youtube"
-                    ? "Synced playback (YouTube)"
-                    : room.currentMedia.category}
-                </Badge>
-              ) : null}
-              {room.currentMedia?.providerId === "youtube" && (
-                <Badge variant="default" size="sm">
-                  Native sync
-                </Badge>
-              )}
-            </div>
+          <div className="flex items-center justify-end">
             {isHost && mediaItems.length > 0 && (
               <select
                 defaultValue={room.currentMediaId ?? ""}
